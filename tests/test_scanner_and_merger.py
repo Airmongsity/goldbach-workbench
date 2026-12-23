@@ -1,11 +1,15 @@
 """Unit tests for Lean 4 scanner, CI alignment, collision/cycle detection, and SQLite catalog."""
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
@@ -13,7 +17,9 @@ if str(SRC) not in sys.path:
 
 from goldbach_workbench.auditor import _run_leck_verify_batch, build_self_contained_audit_slice  # noqa: E402
 from goldbach_workbench.catalog import WorkbenchCatalog  # noqa: E402
-from goldbach_workbench.config import WorkbenchConfig  # noqa: E402
+from goldbach_workbench.cli import build_parser, main  # noqa: E402
+from goldbach_workbench.compiler import compile_workspace_dag  # noqa: E402
+from goldbach_workbench.config import PackageSpec, WorkbenchConfig  # noqa: E402
 from goldbach_workbench.exporter import create_paper_project, export_minimal_bundle  # noqa: E402
 from goldbach_workbench.merger import (  # noqa: E402
     compute_module_cache_key,
@@ -327,6 +333,156 @@ class ScannerAndMergerTests(unittest.TestCase):
             (repo / "lean" / "CliMain.lean").write_text("def main : IO Unit := pure ()\n", encoding="utf-8")
             layout = discover_package_layout(repo)
             self.assertEqual(list(layout.modules.keys()), ["MyLib.Basic"])
+
+
+class PriorityBuildTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.cfg = _make_cfg(root / "wb", *_make_fake_base(root))
+        self.pkg = root / "project"
+        lib = self.pkg / "Lib"
+        lib.mkdir(parents=True)
+        for name, imports in {
+            "A": [], "Z": [], "Edited": ["Z"], "Use": ["Edited"],
+            "Main": ["A", "Use"], "Other": [],
+        }.items():
+            (lib / f"{name}.lean").write_text(
+                "".join(f"import Lib.{m}\n" for m in imports) + f"theorem t{name} : True := trivial\n",
+                encoding="utf-8",
+            )
+        self.cfg.packages = [PackageSpec("demo", "library", str(self.pkg), str(self.pkg), str(self.pkg))]
+        self.calls = []
+        self.fail = ""
+        self.oom_once = False
+        mock = patch("goldbach_workbench.compiler._run_process_with_rusage", side_effect=self.compile)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def compile(self, cmd, **kwargs):
+        name = Path(cmd[-1]).stem
+        self.calls.append(name)
+        if self.oom_once:
+            self.oom_once = False
+            return 137, "", "out of memory", 0.1, 128, False, False, 0.25
+        if name == self.fail:
+            warning = f"{name}.lean:1:1: warning: " + "linter " * 50
+            return 1, "", f"{warning}\n{name}.lean:1:2: error: mismatch", 0.1, 64, False, False, 0.25
+        Path(cmd[cmd.index("-o") + 1]).write_bytes(b"test artifact")
+        return 0, "", "", 0.1, 32, False, False, 0.25
+
+    def build(self, **kwargs):
+        self.calls.clear()
+        return compile_workspace_dag(
+            self.cfg, scan_workspace(self.cfg), target_modules=["Lib.Main"], max_parallel=1, **kwargs
+        )
+
+    def test_first_failure_and_full_recovery(self):
+        self.fail = "Edited"
+        original = self.build()
+        self.assertEqual(self.calls, ["A", "Z", "Edited"])
+        failed = self.build(force=True, check_first=["Lib.Edited"])
+        self.assertEqual(self.calls, ["Z", "Edited"])
+        self.assertFalse(failed.ok)
+        self.assertEqual(failed.first_failure_module, "Lib.Edited")
+        self.assertEqual(failed.error_summary, original.error_summary)
+        self.assertIn("Edited.lean:1:2: error: mismatch", failed.error_summary)
+        self.assertIn("warning:", failed.results["Lib.Edited"].diagnostic)
+        self.assertIsNotNone(failed.first_failure_s)
+        self.assertEqual(failed.cpu_s, 0.5)
+        self.fail = ""
+        fixed = self.build(force=True, check_first=["Lib.Edited"])
+        self.assertTrue(fixed.ok)
+        self.assertEqual(self.calls, ["Z", "Edited", "Use", "A", "Main"])
+        self.assertIsNone(fixed.first_failure_s)
+        self.assertEqual(fixed.total_modules, 5)
+        self.assertEqual(self.build(check_first=["Lib.Edited"]).cache_hits, 5)
+        self.assertFalse(self.calls)
+
+    def test_changed_sources_strict_mode_and_missing_metadata(self):
+        self.assertTrue(self.build().ok)
+        src = self.pkg / "Lib" / "Edited.lean"
+        src.write_text(src.read_text(encoding="utf-8") + "-- edit\n", encoding="utf-8")
+        (self.cfg.olean_dir / "Lib" / "A.meta.json").write_text("{bad", encoding="utf-8")
+        # Strict options invalidate all cache entries. Only Edited changed directly.
+        self.fail = "Edited"
+        fail = self.build(changed_first=True, strict_options=True)
+        self.assertEqual(fail.cache_hits, 0)
+        self.assertEqual(self.calls, ["Z", "Edited"])
+        self.fail = ""
+        fixed = self.build(changed_first=True)
+        self.assertEqual(fixed.cache_hits, 2)
+        self.assertEqual(self.calls, ["Edited", "Use", "Main"])
+        self.assertEqual(self.build(strict_options=True).cache_hits, 1)
+
+    def test_oom_retry_and_out_of_scope_hints(self):
+        for mod in ("Lib.Other", "Lib.Unknown"):
+            failed = self.build(check_first=[mod])
+            self.assertFalse(failed.ok)
+            self.assertIn(mod, failed.error_summary)
+            self.assertEqual(self.calls, [])
+        self.oom_once = True
+        with patch("goldbach_workbench.compiler.build_effective_ladder", return_value=[(1, 2), (1, 1)]):
+            result = self.build(check_first=["Lib.Edited"])
+        self.assertTrue(result.ok)
+        self.assertEqual(result.backoff_steps, 1)
+        self.assertEqual(result.cpu_s, 1.5)
+        self.assertEqual(self.calls, ["Z", "Z", "Edited", "Use", "A", "Main"])
+        self.assertIsNone(result.first_failure_s)
+
+    def test_parallel_failure_counts_cancelled_worker(self):
+        started = threading.Event()
+
+        def run(cmd, **kwargs):
+            if Path(cmd[-1]).stem == "A":
+                started.set()
+                self.assertTrue(kwargs["cancel_events"][0].wait(5))
+                return -9, "", "", 0.1, 128, False, True, 0.5
+            self.assertTrue(started.wait(5))
+            return self.compile(cmd, **kwargs)
+
+        self.fail = "Z"
+        with (
+            patch("goldbach_workbench.compiler._run_process_with_rusage", side_effect=run),
+            patch("goldbach_workbench.compiler.build_effective_ladder", return_value=[(2, 1)]),
+        ):
+            result = compile_workspace_dag(
+                self.cfg, scan_workspace(self.cfg), target_modules=["Lib.Main"],
+                max_parallel=2, check_first=["Lib.Z"],
+            )
+        self.assertFalse(result.ok)
+        self.assertEqual(result.first_failure_module, "Lib.Z")
+        self.assertEqual(result.failed_count, 1)
+        self.assertLessEqual(result.first_failure_s, result.wall_s)
+        self.assertEqual(result.cpu_s, 0.75)
+
+    def test_cli_failure_json(self):
+        self.fail = "Z"
+        self.cfg.save()
+        out = io.StringIO()
+        with (
+            patch("goldbach_workbench.cli.sync_vscode_workspace"),
+            patch("goldbach_workbench.cli.WorkbenchCatalog"),
+            redirect_stdout(out),
+        ):
+            code = main([
+                "build", "Lib.Main", "--dir", str(self.cfg.workbench_root),
+                "--check-first", "Lib.Z", "-j", "1", "--json",
+            ])
+        self.assertEqual(code, 1)
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["first_failure_module"], "Lib.Z")
+        self.assertEqual(result["cpu_s"], 0.25)
+        self.assertEqual(self.calls, ["Z"])
+
+    def test_build_flags(self):
+        args = build_parser().parse_args([
+            "build", "Lib.Main", "--check-first", "Lib.Z", "--check-first", "Lib.Edited", "--changed-first",
+        ])
+        self.assertEqual(args.modules, ["Lib.Main"])
+        self.assertEqual(args.check_first, ["Lib.Z", "Lib.Edited"])
+        self.assertTrue(args.changed_first)
 
 
 if __name__ == "__main__":

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -110,6 +112,32 @@ class ServerApiTests(unittest.TestCase):
                 st, body = _http_json(base_url + "/api/import", {"source": str(ext_lib), "name": "ext-kit"}, token=tok)
                 self.assertEqual(st, 200, msg=body)
                 self.assertEqual(body["module_count"], 1)
+
+                # Validate priority hints before launching a job. This fixture's
+                # fake compiler does not write an olean, so the build must fail.
+                for invalid in ({"check_first": "ExtKit.Core"}, {"changed_first": "false"}):
+                    st, _ = _http_json(base_url + "/api/build", invalid, token=tok)
+                    self.assertEqual(st, 400)
+                st, job = _http_json(
+                    base_url + "/api/build",
+                    {"modules": ["ExtKit.Core"], "check_first": ["ExtKit.Core"], "changed_first": True},
+                    token=tok,
+                )
+                self.assertEqual(st, 202, job)
+                deadline = time.monotonic() + 10
+                while True:
+                    st, report = _http_json(base_url + "/api/jobs/" + job["job_id"])
+                    self.assertEqual(st, 200)
+                    if report["status"] != "running":
+                        break
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.05)
+                self.assertEqual(report["status"], "failed", report)
+                self.assertIn("[CHECK-FIRST] ExtKit.Core", report["logs"])
+                self.assertEqual(report["result"]["first_failure_module"], "ExtKit.Core")
+                self.assertIsNotNone(report["result"]["first_failure_s"])
+                if hasattr(os, "wait4"):
+                    self.assertIsNotNone(report["result"]["cpu_s"])
 
                 # Create paper depending on ExtKit.Core via POST /api/new-paper
                 st, body = _http_json(

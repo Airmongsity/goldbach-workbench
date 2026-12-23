@@ -131,6 +131,7 @@
   <div class="actions">
     <button onclick="doSync()">刷新扫描</button>
     <button class="primary" onclick="triggerBuild()">全量构建 (DAG)</button>
+    <label title="优先编译上次构建后直接改过的模块及其依赖。仍会完成所选范围的构建。"><input type="checkbox" id="changedFirst"> 优先检查改动</label>
     <button onclick="triggerAudit('none')">公理审计</button>
     <span id="kernelAuditGroup" style="display:none;align-items:center;gap:4px;">
       <select id="kernelSelect" style="padding:5px 8px;font-size:12px;"></select>
@@ -464,7 +465,8 @@ async function doRemove(name) {
 
 async function triggerBuild(pkg = null) {
   try {
-    const r = await api('/api/build', { method: 'POST', body: JSON.stringify({ package: pkg }) });
+    const changed_first = document.getElementById('changedFirst').checked;
+    const r = await api('/api/build', { method: 'POST', body: JSON.stringify({ package: pkg, changed_first }) });
     activeJobId = r.job_id;
     switchTab('console', document.querySelector('nav button[data-tab="console"]'));
     toast(`已启动 DAG 构建任务 ${r.job_id}`);
@@ -509,6 +511,8 @@ async function loadJobs() {
     const tail = cur.result && Object.keys(cur.result).length ? '\n--- SUMMARY ---\n' + JSON.stringify(cur.result.summary || {
       ok: cur.result.ok, total: cur.result.total_modules, compiled: cur.result.compiled_count,
       cache_hits: cur.result.cache_hits, failed: cur.result.failed_count,
+      first_failure_module: cur.result.first_failure_module, first_failure_s: cur.result.first_failure_s,
+      cpu_s: cur.result.cpu_s,
       wall_s: cur.result.wall_s, peak_rss_mb: cur.result.peak_rss_mb,
       backoff_steps: cur.result.backoff_steps, stepup_steps: cur.result.stepup_steps,
       error_summary: cur.result.error_summary || cur.error || ''

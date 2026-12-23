@@ -209,6 +209,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         cfg,
         graph,
         target_modules=targets,
+        check_first=args.check_first,
+        changed_first=args.changed_first,
         force=args.force,
         strict_options=args.strict_options,
         max_parallel=args.jobs,
@@ -221,6 +223,8 @@ def cmd_build(args: argparse.Namespace) -> int:
         _emit_json(summary.to_dict())
     else:
         status = "OK" if summary.ok else "FAILED"
+        if summary.first_failure_module:
+            print(f"First failure: {summary.first_failure_module} at {summary.first_failure_s:.2f}s")
         print(
             f"Build {status}: total={summary.total_modules}, compiled={summary.compiled_count}, "
             f"cache_hits={summary.cache_hits}, failed={summary.failed_count}, "
@@ -397,6 +401,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--dir", default=".")
     sp.add_argument("--package", default=None, help="Build all modules of a specific package")
     sp.add_argument("--force", action="store_true", help="Ignore content-addressed .olean cache")
+    sp.add_argument(
+        "--check-first", action="append", metavar="MODULE",
+        help="Prioritize a module and its dependencies inside this build (repeatable)",
+    )
+    sp.add_argument(
+        "--changed-first", action="store_true",
+        help="Prioritize direct edits since the last local build, keeping the full target set",
+    )
     sp.add_argument("--strict-options", action="store_true", help="Enable -DautoImplicit=false -DrelaxedAutoImplicit=false")
     sp.add_argument("-j", "--jobs", type=int, default=None, help="Override max parallel lean processes")
     sp.add_argument("--timeout", type=float, default=600.0, help="Per-module compile timeout in seconds")

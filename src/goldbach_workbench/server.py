@@ -314,6 +314,15 @@ def _make_handler(state: WorkbenchAppState) -> type[BaseHTTPRequestHandler]:
                     pkg = str(body.get("package") or "").strip() or None
                     force = bool(body.get("force", False))
                     strict_opts = bool(body.get("strict_options", False))
+                    check_first = body.get("check_first", [])
+                    changed_first = body.get("changed_first", False)
+                    if (not isinstance(check_first, list) or not isinstance(changed_first, bool)
+                            or any(not isinstance(m, str) or not m.strip() for m in check_first)):
+                        self._send_json(
+                            {"ok": False, "error": "Expected check_first: string[] and changed_first: boolean"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
                     jobs_n = int(body["jobs"]) if body.get("jobs") else None
                     if pkg and cfg.get_package(pkg) is None:
                         self._send_json({"ok": False, "error": f"Package {pkg!r} is not registered"}, HTTPStatus.BAD_REQUEST)
@@ -335,6 +344,8 @@ def _make_handler(state: WorkbenchAppState) -> type[BaseHTTPRequestHandler]:
                             c,
                             g,
                             target_modules=targets,
+                            check_first=[m.strip() for m in check_first],
+                            changed_first=changed_first,
                             force=force,
                             strict_options=strict_opts,
                             max_parallel=jobs_n,

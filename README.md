@@ -93,6 +93,13 @@ source ~/my-math-workbench/workspace/activate-env.sh
 # 动态 DAG 并发编译（自动命中内容寻址 .olean 缓存）
 gb-workbench build --dir ~/my-math-workbench
 
+# 工作台已有构建记录时，优先检查直接改过的模块
+gb-workbench build --dir ~/my-math-workbench --changed-first
+
+# 也可以点名可疑模块（可重复），首次构建也适用
+gb-workbench build MyPaper.Main --dir ~/my-math-workbench \
+  --check-first GoldbachCircleToolkit.GreedyHittingSet
+
 # 权威 Lean Env 全常量公理审计 + 可选独立内核复检（leck / fast-lean-kernel / leanchecker）
 gb-workbench audit --dir ~/my-math-workbench --kernel leck
 
@@ -102,6 +109,14 @@ gb-workbench search "Finset Disjoint" --dir ~/my-math-workbench
 # 导出某模块的确定性审计切片（包含工作台闭包中自定义定义的完整源码体）
 gb-workbench slice MyPaper.Main --dir ~/my-math-workbench
 ```
+
+两个选项可以合用。调度器只调整已就绪模块的顺序，先检查指定模块和必要依赖，再检查依赖它们的模块，空闲槽位仍可处理其他工作。指定模块须在本次构建范围内。成功仍需完成全部目标，缓存校验、编译选项和后续审计规则保持不变。
+
+`--changed-first` 对比本地上次构建记录和当前源码的 SHA-256。首次构建或缺少有效记录的模块不自动提权。Web 工作台可勾选“优先检查改动”，`POST /api/build` 接受 `changed_first`（布尔值）和 `check_first`（模块名数组）。
+
+并行槽较少、可疑模块所在分支能独立编译时，这样更容易提前发现错误。若所有分支都能同时启动，或错误只出现在最终入口，收益可能很小。
+
+`build --json` 仍在结束时输出单个对象。`first_failure_module` 和 `first_failure_s` 记录调度器从进入构建到首次确认模块失败的时间，排除前置扫描、可恢复的 OOM 和用户取消。Linux 下 `cpu_s` 累加各次编译子进程的用户态和内核态用时，含中止和重试，缺少统计时为 `null`。`peak_rss_mb` 是单个子进程的最大峰值。
 
 ### 5. 按最小传递依赖闭包裁剪导出（交付 / 审稿 / 对接 CI）
 

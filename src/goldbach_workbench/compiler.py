@@ -51,6 +51,7 @@ class ModuleBuildResult:
     olean_path: str = ""
     error_code: str = ""
     diagnostic: str = ""
+    cpu_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +66,7 @@ class ModuleBuildResult:
             "olean_path": self.olean_path,
             "error_code": self.error_code,
             "diagnostic": self.diagnostic,
+            "cpu_s": round(self.cpu_s, 3) if self.cpu_s is not None else None,
         }
 
 
@@ -81,6 +83,9 @@ class DagBuildSummary:
     stepup_steps: int = 0
     results: dict[str, ModuleBuildResult] = field(default_factory=dict)
     error_summary: str = ""
+    first_failure_module: str = ""
+    first_failure_s: float | None = None
+    cpu_s: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +99,9 @@ class DagBuildSummary:
             "backoff_steps": self.backoff_steps,
             "stepup_steps": self.stepup_steps,
             "error_summary": self.error_summary,
+            "first_failure_module": self.first_failure_module,
+            "first_failure_s": round(self.first_failure_s, 3) if self.first_failure_s is not None else None,
+            "cpu_s": round(self.cpu_s, 3) if self.cpu_s is not None else None,
             "results": {k: v.to_dict() for k, v in self.results.items()},
         }
 
@@ -260,6 +268,13 @@ def extract_lean_error_diag(combined: str, returncode: int, limit: int = 2400) -
     return "\n".join(selected) if selected else combined[-limit:]
 
 
+def _error_preview(diagnostic: str) -> str:
+    """Keep linter warnings in the log without letting them crowd out the error."""
+    match = re.search(r"^(?:[^\n]*?:\d+:\d+: )?error(?:\([^)\n]*\))?:", diagnostic, re.MULTILINE)
+    start = match.start() if match else 0
+    return diagnostic[start:start + 300]
+
+
 def _kill_proc_group(proc: subprocess.Popen[Any]) -> None:
     if os.name == "posix":
         try:
@@ -280,7 +295,7 @@ def _run_process_with_rusage(
     env: dict[str, str],
     timeout_s: float,
     cancel_events: tuple[threading.Event, ...] = (),
-) -> tuple[int, str, str, float, float, bool, bool]:
+) -> tuple[int, str, str, float, float, bool, bool, float | None]:
     """Run subprocess on Linux and capture exact child peak RSS via os.wait4 (zero external deps)."""
     t0 = time.monotonic()
     with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
@@ -296,6 +311,7 @@ def _run_process_with_rusage(
         cancelled = False
         killed_once = False
         peak_rss_mb = 0.0
+        cpu_s = None
         returncode = -1
         deadline = t0 + timeout_s
 
@@ -325,6 +341,7 @@ def _run_process_with_rusage(
                         returncode = -1
                     # Linux ru_maxrss is in KiB
                     peak_rss_mb = float(getattr(rusage, "ru_maxrss", 0)) / 1024.0
+                    cpu_s = rusage.ru_utime + rusage.ru_stime
                     proc.returncode = returncode
                     break
             else:
@@ -339,7 +356,22 @@ def _run_process_with_rusage(
         stdout = out_f.read().decode("utf-8", errors="replace")
         stderr = err_f.read().decode("utf-8", errors="replace")
         wall_s = time.monotonic() - t0
-        return returncode, stdout, stderr, wall_s, peak_rss_mb, timed_out, cancelled
+        return returncode, stdout, stderr, wall_s, peak_rss_mb, timed_out, cancelled, cpu_s
+
+
+def _edited_since_build(cfg: WorkbenchConfig, graph: WorkspaceGraph, mod: str) -> bool:
+    """A scheduling hint only. Never use last-build metadata to accept an artifact."""
+    path = cfg.olean_dir / Path(*mod.split(".")).with_suffix(".meta.json")
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(meta, dict)
+        and meta.get("module") == mod
+        and isinstance(meta.get("source_sha256"), str)
+        and meta["source_sha256"] != graph.modules[mod].source_sha256
+    )
 
 
 def compile_workspace_dag(
@@ -347,6 +379,8 @@ def compile_workspace_dag(
     graph: WorkspaceGraph,
     *,
     target_modules: list[str] | None = None,
+    check_first: list[str] | None = None,
+    changed_first: bool = False,
     force: bool = False,
     strict_options: bool = False,
     max_parallel: int | None = None,
@@ -406,6 +440,17 @@ def compile_workspace_dag(
     else:
         build_list = list(graph.topo_order)
 
+    priority = set(check_first or ())
+    outside = priority.difference(build_list)
+    if outside:
+        msg = "Priority modules outside the selected build: " + ", ".join(sorted(outside))
+        emit(f"[ERROR] {msg}")
+        return DagBuildSummary(
+            ok=False, total_modules=len(build_list), compiled_count=0, cache_hits=0,
+            failed_count=len(outside), wall_s=time.monotonic() - t_start,
+            peak_rss_mb=0.0, backoff_steps=0, error_summary=msg,
+        )
+
     if not build_list:
         return DagBuildSummary(
             ok=True,
@@ -458,6 +503,9 @@ def compile_workspace_dag(
     peak_rss_mb = 0.0
     backoff_steps = 0
     stepup_steps = 0
+    first_failure_module = ""
+    first_failure_s = None
+    cpu_s: float | None = 0.0
 
     # Phase 1: materialize content-addressed cache hits in 0ms (with atomic links + provenance .meta.json)
     to_compile: set[str] = set()
@@ -518,7 +566,23 @@ def compile_workspace_dag(
             for d in deps:
                 dependents[d].append(mod)
 
-        ready = sorted(m for m, deg in in_degree.items() if deg == 0)
+        # Prioritize only ready work. Never expand the build, bypass a cache
+        # check, or hold an idle slot while a preferred dependency is running.
+        priority.intersection_update(to_compile)
+        if changed_first:
+            priority.update(m for m in to_compile if _edited_since_build(cfg, graph, m))
+        ready_key: Callable[[str], tuple[int, str]] | None = None
+        if priority:
+            emit("[CHECK-FIRST] " + ", ".join(sorted(priority)))
+            prerequisites = set(graph.transitive_closure(sorted(priority)))
+            callers = set(graph.transitive_dependents(sorted(priority)))
+
+            def priority_key(mod: str) -> tuple[int, str]:
+                return (0 if mod in prerequisites else 1 if mod in callers else 2, mod)
+
+            ready_key = priority_key
+
+        ready = sorted((m for m, deg in in_degree.items() if deg == 0), key=ready_key)
         eff_max_p = max_parallel if max_parallel is not None else cfg.max_parallel
         mem_cap_arg = None if max_parallel is not None else cfg.memory_limit_mb
         ladder = build_effective_ladder(eff_max_p, memory_limit_mb=mem_cap_arg)
@@ -566,7 +630,7 @@ def compile_workspace_dag(
                     cmd.extend(["-DautoImplicit=false", "-DrelaxedAutoImplicit=false"])
                 cmd.extend(["-o", str(tmp_olean), "-i", str(tmp_ilean), str(sm.abs_path)])
 
-                rc, stdout, stderr, wall_s, rss_mb, timed_out, was_cancelled = _run_process_with_rusage(
+                rc, stdout, stderr, wall_s, rss_mb, timed_out, was_cancelled, used_cpu = _run_process_with_rusage(
                     cmd,
                     cwd=lean_root,
                     env=env,
@@ -584,6 +648,7 @@ def compile_workspace_dag(
                             wall_s=wall_s,
                             peak_rss_mb=rss_mb,
                             error_code="cancelled",
+                            cpu_s=used_cpu,
                             diagnostic="Build cancelled by user",
                         ),
                         False,
@@ -599,6 +664,7 @@ def compile_workspace_dag(
                             wall_s=wall_s,
                             peak_rss_mb=rss_mb,
                             error_code="aborted",
+                            cpu_s=used_cpu,
                             diagnostic="Aborted after sibling failure or OOM backoff",
                         ),
                         False,
@@ -617,6 +683,7 @@ def compile_workspace_dag(
                             wall_s=wall_s,
                             peak_rss_mb=rss_mb,
                             error_code="compile_timeout",
+                            cpu_s=used_cpu,
                             diagnostic=f"Timed out after {per_module_timeout_s:.0f}s",
                         ),
                         False,
@@ -632,6 +699,7 @@ def compile_workspace_dag(
                             wall_s=wall_s,
                             peak_rss_mb=rss_mb,
                             error_code="oom_killed",
+                            cpu_s=used_cpu,
                             diagnostic=extract_lean_error_diag(combined, rc),
                         ),
                         True,
@@ -647,6 +715,7 @@ def compile_workspace_dag(
                             wall_s=wall_s,
                             peak_rss_mb=rss_mb,
                             error_code="compile_error",
+                            cpu_s=used_cpu,
                             diagnostic=extract_lean_error_diag(combined, rc),
                         ),
                         False,
@@ -687,6 +756,7 @@ def compile_workspace_dag(
                         peak_rss_mb=rss_mb,
                         olean_bytes=size,
                         olean_path=str(out_olean),
+                        cpu_s=used_cpu,
                     ),
                     False,
                 )
@@ -711,9 +781,12 @@ def compile_workspace_dag(
 
                 def _drain_completed(done_futs: set[concurrent.futures.Future[tuple[ModuleBuildResult, bool]]]) -> None:
                     nonlocal compiled_count, peak_rss_mb, hard_error, step_up_pending
+                    nonlocal first_failure_module, first_failure_s, cpu_s
                     for fut in done_futs:
                         in_flight.pop(fut, None)
                         res, is_oom = fut.result()
+                        # Count all attempts, including cancelled siblings and OOM retries.
+                        cpu_s = cpu_s + res.cpu_s if cpu_s is not None and res.cpu_s is not None else None
                         peak_rss_mb = max(peak_rss_mb, res.peak_rss_mb)
                         if res.ok:
                             results[res.module] = res
@@ -727,7 +800,7 @@ def compile_workspace_dag(
                                 in_degree[nxt] -= 1
                                 if in_degree[nxt] == 0:
                                     ready.append(nxt)
-                                    ready.sort()
+                                    ready.sort(key=ready_key)
                             if rung_idx > 0:
                                 step_up_pending = True
                         elif is_oom:
@@ -738,7 +811,11 @@ def compile_workspace_dag(
                             step_aborted_mods.append(res.module)
                         else:
                             results[res.module] = res
-                            hard_error = f"{res.module}: {res.error_code} — {res.diagnostic[:300]}"
+                            if not hard_error:
+                                hard_error = f"{res.module}: {res.error_code} — {_error_preview(res.diagnostic)}"
+                                if res.error_code != "cancelled":
+                                    first_failure_module = res.module
+                                    first_failure_s = time.monotonic() - t_start
                             emit(f"[FAIL] {res.module} ({res.error_code}):\n{res.diagnostic}")
                             step_cancel.set()
 
@@ -776,7 +853,7 @@ def compile_workspace_dag(
                 if rung_idx + 1 < len(ladder):
                     rung_idx += 1
                     backoff_steps += 1
-                    ready = sorted(set(ready) | set(step_oom_mods) | set(step_aborted_mods))
+                    ready = sorted(set(ready) | set(step_oom_mods) | set(step_aborted_mods), key=ready_key)
                     nj, nt = ladder[rung_idx]
                     emit(f"[OOM-BACKOFF] Preserved {compiled_count} compiled modules; stepping down to {nj}j/{nt}t")
                 else:
@@ -790,6 +867,8 @@ def compile_workspace_dag(
                             diagnostic="Exhausted OOM backoff ladder down to 1j/1t",
                         )
                     hard_error = f"OOM exhausted on {', '.join(step_oom_mods)}"
+                    first_failure_module = step_oom_mods[0]
+                    first_failure_s = time.monotonic() - t_start
             elif step_up_pending and ready and rung_idx > 0 and not hard_error:
                 rung_idx -= 1
                 stepup_steps += 1
@@ -810,6 +889,9 @@ def compile_workspace_dag(
         backoff_steps=backoff_steps,
         stepup_steps=stepup_steps,
         results=results,
+        first_failure_module=first_failure_module,
+        first_failure_s=first_failure_s,
+        cpu_s=cpu_s,
         error_summary="" if all_ok else (
             hard_error
             if "hard_error" in locals() and hard_error
